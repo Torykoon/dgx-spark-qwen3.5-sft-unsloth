@@ -7,6 +7,9 @@ __pycache__/
 build/
 dist/
 
+# Training data (may contain proprietary data)
+data/sft_*.json
+
 # Training artifacts
 model/
 outputs/

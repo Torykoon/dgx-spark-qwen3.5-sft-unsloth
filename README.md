@@ -1,194 +1,148 @@
-# Fine-Tuning Qwen3.5-35B-A3B on a Single DGX Spark
+# DGX Spark - Qwen3.5-35B-A3B SFT Fine-Tuning (Unsloth)
 
-bf16 LoRA fine-tuning of [Qwen3.5-35B-A3B](https://huggingface.co/unsloth/Qwen3.5-35B-A3B) (a 35B-total / 3B-active Mixture-of-Experts vision-language model) on a single NVIDIA DGX Spark — without quantization.
+bf16 LoRA SFT fine-tuning of [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) (35B-total / 3B-active MoE vision-language model) on a single NVIDIA DGX Spark — **without quantization**.
 
-This repo exists because **loading a 67 GB bf16 model on DGX Spark's 128 GB unified memory is not straightforward**. The default safetensors loading path OOMs at 66% through weight materialization. NVIDIA's own playbooks sidestep the problem by using 4-bit quantization for anything above 8B parameters. We solved it differently.
+> Based on [kreuzhofer/dgx-spark-unsloth-qwen3.5-training](https://github.com/kreuzhofer/dgx-spark-unsloth-qwen3.5-training) (MIT License).  
+> Customized with additional workarounds, eval support, and TensorBoard monitoring.
+
+## Why This Exists
+
+DGX Spark's unified memory architecture (UMA) causes a **fatal OOM at 66%** when loading a 67 GB bf16 model via HuggingFace transformers' default mmap path. NVIDIA's official playbooks only work around this by using 4-bit quantization, but Unsloth explicitly warns against QLoRA for Qwen3.5 MoE models due to quality degradation.
+
+This project solves it by monkey-patching the safetensors loading path to avoid the mmap double-allocation problem, enabling full bf16 LoRA training.
 
 ## Quick Start
 
 ```bash
-# Build the image (first build is slow — xformers compiles from source)
+# 1. Build the Docker image (first build is slow — xformers compiles from source)
 docker build -t dgx-spark-qwen3.5:latest .
 
-# Run a 5-step smoke test
-./run_train.sh --max_steps 5 --batch_size 1
+# 2. Place your training data in ./data/ (ShareGPT format, JSON or JSONL)
 
-# Full training run with your own data
-./run_train.sh --dataset /workspace/data/your_data.jsonl --num_train_epochs 3
+# 3. Run training
+./run_train.sh
 
-# With W&B logging
-WANDB_API_KEY=your_key ./run_train.sh
+# 4. Monitor (in separate terminals)
+docker logs -f qwen-sft-training
+tensorboard --logdir ./outputs/runs --host 0.0.0.0 --port 6006
 ```
 
-Training data goes in `./data/` as JSONL in [ShareGPT/ChatML format](https://huggingface.co/docs/trl/dataset_formats#sharegpt-format). A 5-example sample is included at `data/train.jsonl`.
+## The Core Problem: OOM at 66%
 
-## The Problem: OOM at 66%
+### DGX Spark Hardware
 
-DGX Spark uses a **unified memory architecture (UMA)** — the CPU and GPU share the same 128 GB LPDDR5x pool. The Linux kernel sees ~119 GB (the GPU firmware reserves ~9 GB). PyTorch reports 119.6 GB of CUDA memory.
+| | |
+|---|---|
+| **System** | NVIDIA DGX Spark (GB10 Grace Blackwell Superchip) |
+| **GPU** | 1x Blackwell, 20-core ARM Grace CPU |
+| **Memory** | 128 GB unified LPDDR5x (shared CPU/GPU, 273 GB/s) |
+| **OS visible RAM** | ~119 GB (9 GB reserved by GPU firmware) |
+| **CUDA arch** | sm_121 / compute_121 |
 
-Qwen3.5-35B-A3B is 67 GB on disk in bf16. It should comfortably fit in 119 GB, leaving ~52 GB for LoRA adapters, optimizer states, gradients, and activations (Unsloth estimates ~74 GB total for bf16 LoRA training).
+### Why It Fails
 
-But it doesn't load. It dies at exactly 66% every time:
-
-```
-Loading weights:  66%|██████▋   | 680/1026 [02:45<00:38]
-Killed  (exit code 137)
-```
-
-### Why: The mmap double-allocation
-
-HuggingFace transformers loads safetensors files using memory-mapped I/O (`mmap`). Here's what happens on a normal discrete-GPU system:
-
-1. `safe_open()` memory-maps all 14 shard files into the CPU's address space
-2. The kernel lazily faults pages into the **page cache** as tensors are read
-3. Each tensor is materialized into **GPU VRAM**
-4. Two separate memory pools — no conflict
-
-On DGX Spark's UMA, steps 2 and 3 compete for the **same physical memory**:
+HuggingFace transformers loads safetensors via **memory-mapped I/O (mmap)**. On discrete GPU systems, mmap pages live in CPU RAM while CUDA tensors live in separate GPU VRAM — no conflict. On DGX Spark's UMA:
 
 ```
-Page cache (mmap'd shards):   ~67 GB  ← lives in the shared pool
-CUDA tensors (materialized):  ~67 GB  ← lives in the SAME shared pool
-                              -------
-Total needed:                 ~134 GB
-Available:                    ~119 GB  ← OOM at 119/134 = 66% ✓
+Page cache (mmap'd 14 shards):   ~67 GB  ← shared memory pool
+CUDA tensors (materialized):     ~67 GB  ← SAME shared memory pool
+                                 -------
+Total needed:                    ~134 GB
+Available:                       ~119 GB  ← OOM at 119/134 = 66%
 ```
 
-The math checks out perfectly: 66% of 1026 parameters = 677 weights, which is exactly where the OOM killer fires.
-
-### What doesn't work
-
-We tried everything before arriving at the solution:
+### What Doesn't Work
 
 | Approach | Result |
 |---|---|
-| `device_map="sequential"` | Same OOM at 66% — doesn't change mmap behavior |
-| `device_map={"": 0}` | Same OOM — forces all weights to GPU immediately, worse |
-| `offload_state_dict=True` | Same OOM — Unsloth's loading path ignores it |
-| `SAFETENSORS_FAST_GPU=1` | Same OOM — safetensors still mmaps internally |
-| `load_in_4bit=True` (QLoRA) | OOM even earlier at 4% — BnB quantization creates large intermediate buffers on top of the mmap |
-| Moving env var manipulation after loading | Same OOM — loading behavior unchanged |
-| Eager loading to CPU + `posix_fadvise` | Same OOM — CPU tensors are in the same UMA pool |
+| `device_map="sequential"` | Same OOM at 66% |
+| `offload_state_dict=True` | Unsloth ignores it |
+| `SAFETENSORS_FAST_GPU=1` | safetensors still mmaps internally |
+| `load_in_4bit=True` (QLoRA) | OOM at 4% (BnB intermediate buffers) |
+| CPU eager loading + `posix_fadvise` | Same OOM (CPU tensors in same UMA pool) |
 
-### What NVIDIA recommends
+## Solutions & Workarounds
 
-NVIDIA's official [DGX Spark Playbooks](https://github.com/NVIDIA/dgx-spark-playbooks) use **4-bit quantization** for any model above 8B parameters:
+### Workaround 0: Force Single-Process Mode
 
-- The [Unsloth playbook](https://build.nvidia.com/spark/unsloth) uses `load_in_4bit=True` with a small model (Phi-3.5-mini)
-- The [PyTorch fine-tune playbook](https://build.nvidia.com/spark/pytorch-fine-tune) uses a pre-quantized `unsloth/Meta-Llama-3.1-70B-bnb-4bit` (~35 GB on disk)
+NVIDIA base Docker image sets `WORLD_SIZE/RANK/LOCAL_RANK` + additional `TORCHELASTIC_*` env vars that cause Accelerate to detect a distributed environment. We remove all of them and explicitly set `ACCELERATE_DISTRIBUTED_TYPE=NO`.
 
-This works because a 4-bit model is small enough that `mmap + CUDA < 119 GB`. But Unsloth [explicitly warns](https://docs.unsloth.ai/basics/qwen3-how-to-run-and-fine-tune#fine-tuning) against QLoRA for Qwen3.5 MoE models due to quality degradation.
+### Workaround 1: `fix_untrained_tokens` Crash
 
-## The Solution: `_EagerSafeOpen`
+Unsloth's `fix_untrained_tokens` crashes on MoE models with `meta` device embeddings. Patched to no-op — safe for Qwen3.5 (fully trained vocabulary).
 
-We monkey-patch `transformers.modeling_utils.safe_open` with a wrapper that changes the loading strategy:
+### Workaround 2: `_EagerSafeOpen` (Core OOM Fix)
 
-```python
-class _EagerSafeOpen:
-    def __init__(self, filename, framework="pt", device="cpu"):
-        target = "cuda:0" if device == "cpu" else device
-        with original_safe_open(filename, framework=framework, device=target) as f:
-            self._keys = list(f.keys())
-            for k in self._keys:
-                self._tensors[k] = f.get_tensor(k)   # eager load to CUDA
-        drop_page_cache(filename)                      # evict mmap pages
-        gc.collect()
-```
+Monkey-patches `transformers.modeling_utils.safe_open` to:
+1. Load each tensor **directly to CUDA** (no CPU intermediate on UMA)
+2. **Close each shard immediately** after loading (don't hold all 14 open)
+3. **Evict page cache** via `posix_fadvise(POSIX_FADV_DONTNEED)` per shard
 
-**What changed:**
+Peak memory: **~72 GB** instead of ~134 GB — fits in 119 GB.
 
-1. **Direct-to-CUDA loading**: Instead of loading to CPU (which on UMA is the same pool as GPU), we load each tensor directly to `cuda:0`. The safetensors library reads from the mmap'd file and writes directly into CUDA-allocated memory.
+### Workaround 3: VL Processor Text-Only Path
 
-2. **Eager per-shard loading**: Instead of keeping all 14 shard file handles open (holding ~67 GB of mmap pages hostage), we eagerly load all tensors from each shard, then close it.
-
-3. **Page cache eviction**: After closing each shard, we call `posix_fadvise(fd, 0, size, POSIX_FADV_DONTNEED)` to advise the kernel that those pages are no longer needed. The kernel is free to reclaim them immediately.
-
-**Memory profile:**
-
-```
-One shard's mmap (transient):    ~5 GB   ← evicted after each shard
-CUDA tensors (accumulated):     ~67 GB   ← the only persistent copy
-                                -------
-Peak:                           ~72 GB   ← fits in 119 GB ✓
-```
-
-After loading, the model uses ~67 GB, leaving ~52 GB for LoRA adapters (~0.5 GB), AdamW 8-bit optimizer states (~1 GB), gradients + activations with gradient checkpointing (~3-5 GB), and plenty of headroom.
-
-## Additional Workarounds
-
-### `fix_untrained_tokens` crash
-
-Unsloth's `fix_untrained_tokens` scans the embedding matrix for untrained token rows. On large MoE models, the embeddings start on the `meta` device (a PyTorch placeholder with no storage) and crash with `NotImplementedError: Cannot copy out of meta tensor`. We monkey-patch it to a no-op — safe for Qwen3.5 since its tokenizer vocabulary is fully trained.
-
-### VL tokenizer text-only path
-
-Qwen3.5-35B-A3B is a vision-language model. Its "tokenizer" is actually a `Qwen3VLProcessor` that wraps a text tokenizer. Calling the processor directly on text triggers image-processing code that crashes with `PIL.UnidentifiedImageError`. For text-only fine-tuning, we access the underlying text tokenizer:
+Qwen3.5-35B-A3B is a VLM. Its tokenizer is a `Qwen3VLProcessor` that crashes on text-only input. We extract the underlying text tokenizer and pass it directly to SFTTrainer:
 
 ```python
 text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
-ids = text_tokenizer.encode(text, truncation=True, max_length=max_seq_length)
+trainer = SFTTrainer(model=model, tokenizer=text_tokenizer, ...)
 ```
 
-### transformers version pin
+> **Note:** Text-only SFT is safe — M-RoPE is mathematically equivalent to 1D-RoPE for text inputs (Qwen2-VL paper, arXiv:2409.12191). Vision encoder is not invoked when `pixel_values=None`.
 
-- **v4.x**: Doesn't recognize the `qwen3_5_moe` architecture (`KeyError: 'qwen3_5_moe'`)
-- **v5.2.0**: Works correctly with Unsloth 2026.3.4
-- **v5.3.0.dev0**: Breaks Unsloth due to `auto_docstring` changes (`NameError`)
+### transformers Version Pin
 
-The Dockerfile installs transformers v5.2.0 after `uv sync` (which would otherwise downgrade to the locked v4.x version).
-
-## Hardware
-
-| | |
-|---|---|
-| **System** | NVIDIA DGX Spark |
-| **GPU** | 1x Blackwell (GB10 Grace Blackwell Superchip) |
-| **CPU** | 20-core ARM Grace |
-| **Memory** | 128 GB unified LPDDR5x (shared CPU/GPU, 273 GB/s) |
-| **CUDA arch** | sm_121 / compute_121 |
-| **OS visible RAM** | ~119 GB (9 GB reserved by GPU firmware) |
-| **CUDA reported** | 119.635 GB max, ~124 GB free at idle |
-
-## Model
-
-| | |
-|---|---|
-| **Name** | [Qwen3.5-35B-A3B](https://huggingface.co/unsloth/Qwen3.5-35B-A3B) |
-| **Architecture** | Mixture-of-Experts (MoE) with early-fusion vision |
-| **Total parameters** | ~35B |
-| **Active parameters** | ~3B per token |
-| **Disk size** | 67 GB (14 safetensors shards, bf16) |
-| **Training method** | bf16 LoRA (rank 16, all attention + MLP projections) |
-| **Framework** | Unsloth 2026.3.4 + TRL SFTTrainer + transformers 5.2.0 |
+- **v4.x**: `KeyError: 'qwen3_5_moe'`
+- **v5.2.0**: Works correctly
+- **v5.3.0.dev0**: Breaks Unsloth (`auto_docstring` NameError)
 
 ## Training Configuration
 
-Default settings in `train.py` (all overridable via CLI):
-
 | Parameter | Default | Notes |
 |---|---|---|
-| Precision | bf16 | NOT QLoRA — Unsloth recommends against 4-bit for Qwen3.5 |
+| Precision | bf16 | NOT QLoRA — Unsloth warns against 4-bit for Qwen3.5 MoE |
 | LoRA rank | 16 | Applied to q/k/v/o_proj + gate/up/down_proj |
-| Batch size | 2 | Per-device |
-| Gradient accumulation | 4 | Effective batch size = 8 |
+| Batch size | 2 | Per-device, gradient accumulation = 4 (effective = 8) |
 | Optimizer | AdamW 8-bit | Via bitsandbytes |
 | Learning rate | 2e-4 | Linear schedule |
+| Epochs | 3 | Configurable via `--num_train_epochs` |
 | Sequence length | 2048 | |
-| Gradient checkpointing | Unsloth | Memory-efficient implementation |
+| Eval | Every 100 steps | On validation dataset if `--eval_dataset` provided |
+| Logging | TensorBoard | Logs saved to `./outputs/runs/` |
+
+All parameters are overridable via CLI arguments to `run_train.sh`.
+
+## Dataset Format
+
+Training data in `./data/` as JSON array or JSONL in [ShareGPT format](https://huggingface.co/docs/trl/dataset_formats#sharegpt-format):
+
+```json
+{"conversations": [
+  {"from": "system", "value": "You are a helpful assistant."},
+  {"from": "human", "value": "What is 2+2?"},
+  {"from": "gpt", "value": "4."}
+]}
+```
 
 ## Project Structure
 
 ```
 .
-├── train.py              # Training script with all UMA workarounds
-├── run_train.sh          # Docker run wrapper with correct flags
-├── Dockerfile            # Based on nvcr.io/nvidia/pytorch:25.10-py3
-├── pyproject.toml        # Dependencies managed by uv
-├── uv.lock               # Locked dependency versions
+├── train.py                          # Training script with all UMA workarounds
+├── run_train.sh                      # Docker run wrapper
+├── Dockerfile                        # Based on nvcr.io/nvidia/pytorch:25.10-py3
+├── pyproject.toml                    # Dependencies managed by uv
+├── uv.lock                          # Locked dependency versions
+├── DGX_SPARK_SFT_TRAINING_REPORT.md # Detailed training report (KR)
 ├── data/
-│   └── train.jsonl       # 5-example sample dataset (ShareGPT format)
-├── model/                # HuggingFace model cache (auto-created, gitignored)
-└── outputs/              # Checkpoints and LoRA adapters (auto-created, gitignored)
+│   └── (your training data here)     # ShareGPT format, JSON or JSONL
+├── model/                            # HuggingFace model cache (gitignored)
+└── outputs/                          # Checkpoints and LoRA adapters (gitignored)
+    ├── lora_adapter/                 # Final LoRA adapter
+    ├── runs/                         # TensorBoard logs
+    ├── checkpoint-*/                 # Intermediate checkpoints (every 100 steps)
+    └── eval_results.json             # Final evaluation results
 ```
 
 ## Volume Mounts
@@ -197,46 +151,38 @@ Default settings in `train.py` (all overridable via CLI):
 
 | Host | Container | Purpose |
 |---|---|---|
-| `./data/` | `/workspace/data/` | Training data (JSONL) |
-| `./model/` | `/workspace/model/` | HuggingFace model cache (set as `HF_HOME`) |
-| `./outputs/` | `/workspace/outputs/` | Checkpoints and final LoRA adapter |
-
-The model cache persists across runs — the 67 GB download only happens once.
-
-## Dataset Format
-
-Training data is JSONL with ShareGPT-style conversations:
-
-```json
-{"conversations": [
-  {"role": "system", "content": "You are a helpful assistant."},
-  {"role": "user", "content": "What is 2+2?"},
-  {"role": "assistant", "content": "4."}
-]}
-```
-
-Each line is one training example. The `system` message is optional.
+| `$MODEL_PATH` (default: `/home/spark/models/Qwen3.5-35B-A3B`) | `/workspace/model` | Pre-downloaded model weights |
+| `./data/` | `/workspace/data/` | Training & validation data |
+| `./outputs/` | `/workspace/outputs/` | Checkpoints, logs, LoRA adapter |
 
 ## Environment Variables
 
 | Variable | Purpose |
 |---|---|
 | `IMAGE` | Docker image name (default: `dgx-spark-qwen3.5:latest`) |
-| `WANDB_API_KEY` | Weights & Biases logging (optional — disabled if unset) |
+| `MODEL_PATH` | Host path to model directory (default: `/home/spark/models/Qwen3.5-35B-A3B`) |
+| `WANDB_API_KEY` | Weights & Biases logging (optional) |
 | `HF_TOKEN` | HuggingFace token for gated models (optional) |
-| `PYTORCH_CUDA_ALLOC_CONF` | Set to `expandable_segments:True` by `run_train.sh` |
+
+## Monitoring
+
+```bash
+# Real-time console log
+docker logs -f qwen-sft-training
+
+# TensorBoard visualization (train/eval loss, learning rate)
+tensorboard --logdir ./outputs/runs --host 0.0.0.0 --port 6006
+```
 
 ## References
 
-- [NVIDIA Forum: mmap slowness on DGX Spark](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886) — NVIDIA engineer confirms mmap overhead on UMA
-- [NVIDIA Forum: DGX Spark zombie on OOM](https://forums.developer.nvidia.com/t/dgx-spark-becomes-unresponsive-zombie-instead-of-throwing-cuda-oom/353752) — PyTorch allocator requests memory indefinitely on UMA
-- [ComfyUI #10896](https://github.com/comfyanonymous/ComfyUI/issues/10896) — "safetensor is first loaded in RAM, and then in VRAM, which on the Spark is also RAM"
-- [PyTorch #174358](https://github.com/pytorch/pytorch/issues/174358) — PyTorch unbounded allocation on unified memory
-- [DGX Spark Porting Guide](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/optimization.html) — `cudaMemGetInfo` underreports on UMA
-- [NVIDIA DGX Spark Playbooks](https://github.com/NVIDIA/dgx-spark-playbooks) — Official training recipes
-- [Unsloth Qwen3.5 docs](https://docs.unsloth.ai/basics/qwen3-how-to-run-and-fine-tune) — "QLoRA 4-bit is not recommended for Qwen3.5 MoE"
-- [fastsafetensors](https://arxiv.org/html/2505.23072v1) — Zero-copy GPUDirect loading (future alternative)
+- [kreuzhofer/dgx-spark-unsloth-qwen3.5-training](https://github.com/kreuzhofer/dgx-spark-unsloth-qwen3.5-training) — Original project (MIT License)
+- [NVIDIA Forum: mmap slowness on DGX Spark](https://forums.developer.nvidia.com/t/very-slow-mmap-on-dgx-spark-that-affects-model-loading-questions-to-nvidia/349886)
+- [ComfyUI #10896](https://github.com/comfyanonymous/ComfyUI/issues/10896) — UMA double-allocation documented
+- [PyTorch #174358](https://github.com/pytorch/pytorch/issues/174358) — Unbounded allocation on unified memory
+- [Unsloth Qwen3.5 docs](https://docs.unsloth.ai/basics/qwen3-how-to-run-and-fine-tune) — QLoRA not recommended for MoE
+- [Qwen2-VL Paper (arXiv:2409.12191)](https://arxiv.org/abs/2409.12191) — M-RoPE text equivalence
 
 ## License
 
-Apache 2.0
+MIT — see [LICENSE](LICENSE).

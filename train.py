@@ -13,11 +13,17 @@ import os
 # cause accelerate to detect a distributed environment.  The Trainer then
 # refuses to run with device_map='auto'.  Remove them so accelerate falls
 # back to single-process (non-distributed) mode.
-for _var in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT"):
+for _var in ("WORLD_SIZE", "RANK", "LOCAL_RANK", "MASTER_ADDR", "MASTER_PORT",
+             "TORCHELASTIC_RUN_ID", "GROUP_RANK", "ROLE_RANK", "LOCAL_WORLD_SIZE",
+             "GROUP_WORLD_SIZE", "ROLE_WORLD_SIZE", "TORCHELASTIC_RESTART_COUNT",
+             "TORCHELASTIC_MAX_RESTARTS", "OMP_NUM_THREADS"):
     os.environ.pop(_var, None)
+os.environ["ACCELERATE_DISTRIBUTED_TYPE"] = "NO"
 
 import argparse
 import gc
+import json
+import math
 from datasets import load_dataset
 from unsloth import FastModel
 from unsloth.chat_templates import standardize_sharegpt, get_chat_template
@@ -165,6 +171,10 @@ def parse_args():
                         help="LoRA rank")
     parser.add_argument("--save_merged", action="store_true",
                         help="Save merged 16-bit model after training")
+    parser.add_argument("--eval_dataset", type=str, default=None,
+                        help="Path to JSON/JSONL validation data in ShareGPT format")
+    parser.add_argument("--eval_steps", type=int, default=100,
+                        help="Run evaluation every N steps")
     return parser.parse_args()
 
 
@@ -217,21 +227,16 @@ def main():
     # Qwen3.5-35B-A3B is a vision-language model.  Its tokenizer is a
     # Qwen3VLProcessor that wraps a text tokenizer.  Calling the processor
     # directly on text triggers image-processing code that crashes.
-    # We access the underlying text tokenizer for encoding.
+    # We access the underlying text tokenizer for tokenization and collation.
     text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
 
-    def tokenize(examples):
-        all_ids = []
-        all_masks = []
-        for text in examples["text"]:
-            ids = text_tokenizer.encode(
-                text, truncation=True, max_length=args.max_seq_length
-            )
-            all_ids.append(ids)
-            all_masks.append([1] * len(ids))
-        return {"input_ids": all_ids, "attention_mask": all_masks, "labels": all_ids}
-
-    dataset = dataset.map(tokenize, batched=True, remove_columns=dataset.column_names)
+    # ---- Eval Dataset ----
+    eval_dataset = None
+    if args.eval_dataset:
+        eval_dataset = load_dataset("json", data_files=args.eval_dataset, split="train")
+        eval_dataset = standardize_sharegpt(eval_dataset)
+        eval_dataset = eval_dataset.map(apply_template, batched=True)
+        print(f"Eval dataset: {len(eval_dataset)} examples")
 
     # ---- Training ----
     training_args = SFTConfig(
@@ -253,18 +258,32 @@ def main():
         seed=42,
         max_seq_length=args.max_seq_length,
         packing=False,
-        report_to="wandb" if os.environ.get("WANDB_API_KEY") else "none",
+        eval_strategy="steps" if args.eval_dataset else "no",
+        eval_steps=args.eval_steps if args.eval_dataset else None,
+        logging_dir=f"{args.output_dir}/runs",
+        report_to="tensorboard",
     )
 
     trainer = SFTTrainer(
         model=model,
-        tokenizer=tokenizer,
+        tokenizer=text_tokenizer,
         train_dataset=dataset,
+        eval_dataset=eval_dataset,
         args=training_args,
     )
 
     print(f"Training on {len(dataset)} examples, max_seq_length={args.max_seq_length}")
     trainer.train()
+
+    # ---- Final Evaluation ----
+    if eval_dataset is not None:
+        metrics = trainer.evaluate()
+        perplexity = math.exp(metrics["eval_loss"])
+        metrics["eval_perplexity"] = perplexity
+        print(f"Final eval metrics: {metrics}")
+        with open(f"{args.output_dir}/eval_results.json", "w") as f:
+            json.dump(metrics, f, indent=2, ensure_ascii=False)
+        print(f"Eval results saved to {args.output_dir}/eval_results.json")
 
     # ---- Save ----
     model.save_pretrained(f"{args.output_dir}/lora_adapter")
